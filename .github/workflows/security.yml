@@ -1,1 +1,206 @@
 
+name: DevSecOps Security Pipeline
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sast:
+    name: SAST - Semgrep
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Semgrep
+        run: pip install semgrep
+
+      - name: Run Semgrep scan
+        run: |
+          semgrep scan --config p/default \
+            --json --output semgrep-raw.json
+
+      - name: Sanitize SAST report
+        if: always()
+        run: |
+          jq '{
+            results: [.results[] | {
+              check_id, path, start, end,
+              severity: .extra.severity
+            }],
+            error_count: (.errors | length)
+          }' semgrep-raw.json > semgrep-report.json
+
+      - name: Upload SAST report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sast-results
+          path: semgrep-report.json
+          retention-days: 30
+
+  sca:
+    name: SCA - pip-audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pip-audit
+        run: pip install pip-audit
+
+      - name: Run dependency scan
+        run: |
+          pip-audit -r requirements.txt \
+            --format json \
+            --output sca-report.json
+
+      - name: Upload SCA report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sca-results
+          path: sca-report.json
+          retention-days: 30
+
+  secrets:
+    name: Secrets - Gitleaks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks scan
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo" \
+            ghcr.io/gitleaks/gitleaks:v8.24.2 \
+            git /repo \
+            --redact=100 \
+            --report-format json \
+            --report-path /repo/gitleaks-raw.json \
+            --exit-code 10
+
+      - name: Sanitize Gitleaks report
+        if: always()
+        run: |
+          if [ -f gitleaks-raw.json ]; then
+            jq 'map({RuleID, File, StartLine, EndLine, Commit})' \
+              gitleaks-raw.json > gitleaks-report.json
+            rm -f gitleaks-raw.json
+          else
+            exit 1
+          fi
+
+      - name: Upload secrets report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: secrets-results
+          path: gitleaks-report.json
+          retention-days: 30
+          if-no-files-found: error
+
+  dast:
+    name: DAST - OWASP ZAP
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install application dependencies
+        run: pip install -r requirements.txt
+
+      - name: Start application
+        run: |
+          nohup python -m flask --app app run \
+            --host 127.0.0.1 --port 5000 \
+            > application.log 2>&1 &
+          echo $! > app.pid
+
+      - name: Verify application availability
+        run: |
+          for i in {1..30}; do
+            if curl -fsS http://127.0.0.1:5000/ > /dev/null; then
+              echo "Application is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Application failed to start"
+          exit 1
+
+      - name: Prepare report directory
+        run: |
+          mkdir -p zap-results
+          chmod 777 zap-results
+
+      - name: Run OWASP ZAP baseline scan
+        run: |
+          docker run --rm \
+            --network host \
+            -v "$PWD/zap-results:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py \
+            -t http://127.0.0.1:5000 \
+            -m 1 \
+            -J zap-raw.json \
+            -r zap-raw.html
+
+      - name: Sanitize ZAP report
+        if: always()
+        run: |
+          jq '{
+            site: [.site[] | {
+              alerts: [.alerts[] | {
+                pluginid, alert, riskcode,
+                confidence, count
+              }]
+            }]
+          }' zap-results/zap-raw.json > zap-report.json
+
+      - name: Upload DAST report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dast-results
+          path: zap-report.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Stop application
+        if: always()
+        run: |
+          if [ -f app.pid ]; then
+            kill "$(cat app.pid)" || true
+          fi
