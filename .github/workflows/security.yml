@@ -38,22 +38,38 @@ jobs:
       - name: Run Semgrep scan
         run: |
           semgrep scan --config p/default \
+            --strict \
             --json \
             --output semgrep-raw.json
 
       - name: Sanitize SAST report
         if: always()
         run: |
-          jq '{
-            results: [.results[] | {
-              check_id,
-              path,
-              start,
-              end,
-              severity: .extra.severity
-            }],
-            error_count: (.errors | length)
-          }' semgrep-raw.json > semgrep-report.json
+          jq -e '
+            select((.results | type) == "array"
+              and (.errors | type) == "array") |
+            {
+              results: [.results[] | {
+                check_id,
+                path,
+                start,
+                end,
+                severity: .extra.severity
+              }],
+              error_count: (.errors | length)
+            }' semgrep-raw.json > semgrep-report.json
+
+      - name: Evaluate SAST security threshold
+        if: always()
+        run: |
+          jq -e '
+            (.error_count == 0) and
+            ([.results[] |
+              select(.severity == "ERROR"
+                or .severity == "HIGH"
+                or .severity == "CRITICAL")
+            ] | length == 0)
+          ' semgrep-report.json
 
       - name: Upload SAST report
         if: always()
@@ -90,8 +106,21 @@ jobs:
       - name: Run dependency scan
         run: |
           pip-audit -r requirements.txt \
+            --strict \
             --format json \
             --output sca-report.json
+
+      - name: Evaluate SCA security threshold
+        if: always()
+        run: |
+          jq -e '
+            (.dependencies | type == "array") and
+            (.dependencies | length > 0) and
+            (all(.dependencies[];
+              (has("skip_reason") | not) and
+              (.vulns | type == "array") and
+              (.vulns | length == 0)))
+          ' sca-report.json
 
       - name: Upload SCA report
         if: always()
@@ -135,18 +164,23 @@ jobs:
       - name: Sanitize Gitleaks report
         if: always()
         run: |
-          if [ -f gitleaks-raw.json ]; then
-            jq 'map({
+          jq -e '
+            select(type == "array") |
+            map({
               RuleID,
               File,
               StartLine,
               EndLine,
               Commit
-            })' gitleaks-raw.json > gitleaks-report.json
-          else
-            echo "Gitleaks report was not generated"
-            exit 1
-          fi
+            })
+          ' gitleaks-raw.json > gitleaks-report.json
+
+      - name: Evaluate secrets security threshold
+        if: always()
+        run: |
+          jq -e '
+            type == "array" and length == 0
+          ' gitleaks-report.json
 
       - name: Upload secrets report
         if: always()
@@ -208,6 +242,8 @@ jobs:
 
       - name: Run OWASP ZAP baseline scan
         run: |
+          status=0
+
           docker run --rm \
             --network host \
             -v "$PWD/zap-results:/zap/wrk:rw" \
@@ -216,22 +252,50 @@ jobs:
             -t http://127.0.0.1:5000 \
             -m 1 \
             -J zap-raw.json \
-            -r zap-raw.html
+            -r zap-raw.html \
+            -s > zap-results/zap-scan.log 2>&1 || status=$?
+
+          echo "ZAP exit code: $status"
+
+          case "$status" in
+            0|1|2)
+              echo "Scan completed. Evaluating report."
+              ;;
+            *)
+              echo "ZAP execution failure"
+              exit 1
+              ;;
+          esac
 
       - name: Sanitize ZAP report
         if: always()
         run: |
-          jq '{
-            site: [.site[] | {
-              alerts: [.alerts[] | {
-                pluginid,
-                alert,
-                riskcode,
-                confidence,
-                count
+          jq -e '
+            select((.site | type) == "array"
+              and (.site | length) > 0
+              and all(.site[];
+                (.alerts | type) == "array")) |
+            {
+              site: [.site[] | {
+                alerts: [.alerts[] | {
+                  pluginid,
+                  alert,
+                  riskcode,
+                  confidence,
+                  count
+                }]
               }]
-            }]
-          }' zap-results/zap-raw.json > zap-report.json
+            }
+          ' zap-results/zap-raw.json > zap-report.json
+
+      - name: Evaluate DAST security threshold
+        if: always()
+        run: |
+          jq -e '
+            [.site[].alerts[] |
+              select((.riskcode | tonumber) >= 3)
+            ] | length == 0
+          ' zap-report.json
 
       - name: Upload DAST report
         if: always()
@@ -248,3 +312,61 @@ jobs:
           if [ -f app.pid ]; then
             kill "$(cat app.pid)" || true
           fi
+
+  # ==============================
+  # SECURITY GATE
+  # ==============================
+
+  security_gate:
+    name: Security Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [sast, sca, secrets, dast]
+    if: always()
+
+    steps:
+      - name: Evaluate scanner status
+        env:
+          SAST_STATUS: ${{ needs.sast.result }}
+          SCA_STATUS: ${{ needs.sca.result }}
+          SECRETS_STATUS: ${{ needs.secrets.result }}
+          DAST_STATUS: ${{ needs.dast.result }}
+        run: |
+          {
+            echo "DevSecOps Security Gate"
+            echo "======================"
+            echo "Commit: $GITHUB_SHA"
+            echo "Workflow run: $GITHUB_RUN_ID"
+            echo ""
+            echo "SAST: $SAST_STATUS"
+            echo "SCA: $SCA_STATUS"
+            echo "Secrets: $SECRETS_STATUS"
+            echo "DAST: $DAST_STATUS"
+            echo ""
+          } > gate-summary.txt
+
+          if [[ "$SAST_STATUS" != "success" ||
+                "$SCA_STATUS" != "success" ||
+                "$SECRETS_STATUS" != "success" ||
+                "$DAST_STATUS" != "success" ]]; then
+
+            echo "SECURITY GATE: FAILED" \
+              | tee -a gate-summary.txt
+
+            cat gate-summary.txt >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          echo "SECURITY GATE: PASSED" \
+            | tee -a gate-summary.txt
+
+          cat gate-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload security gate report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-results
+          path: gate-summary.txt
+          retention-days: 30
+          if-no-files-found: error
