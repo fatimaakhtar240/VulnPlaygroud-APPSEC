@@ -11,13 +11,21 @@ permissions:
   contents: read
 
 jobs:
+
+  # ==============================
+  # SAST - Semgrep
+  # ==============================
+
   sast:
     name: SAST - Semgrep
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -30,14 +38,18 @@ jobs:
       - name: Run Semgrep scan
         run: |
           semgrep scan --config p/default \
-            --json --output semgrep-raw.json
+            --json \
+            --output semgrep-raw.json
 
       - name: Sanitize SAST report
         if: always()
         run: |
           jq '{
             results: [.results[] | {
-              check_id, path, start, end,
+              check_id,
+              path,
+              start,
+              end,
               severity: .extra.severity
             }],
             error_count: (.errors | length)
@@ -50,14 +62,22 @@ jobs:
           name: sast-results
           path: semgrep-report.json
           retention-days: 30
+          if-no-files-found: error
+
+  # ==============================
+  # SCA - pip-audit
+  # ==============================
 
   sca:
     name: SCA - pip-audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -80,20 +100,30 @@ jobs:
           name: sca-results
           path: sca-report.json
           retention-days: 30
+          if-no-files-found: error
+
+  # ==============================
+  # Secrets - Gitleaks
+  # ==============================
 
   secrets:
     name: Secrets - Gitleaks
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Run Gitleaks scan
         run: |
           docker run --rm \
+            -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory \
+            -e GIT_CONFIG_VALUE_0=/repo \
             -v "$PWD:/repo" \
             ghcr.io/gitleaks/gitleaks:v8.24.2 \
             git /repo \
@@ -106,10 +136,15 @@ jobs:
         if: always()
         run: |
           if [ -f gitleaks-raw.json ]; then
-            jq 'map({RuleID, File, StartLine, EndLine, Commit})' \
-              gitleaks-raw.json > gitleaks-report.json
-            rm -f gitleaks-raw.json
+            jq 'map({
+              RuleID,
+              File,
+              StartLine,
+              EndLine,
+              Commit
+            })' gitleaks-raw.json > gitleaks-report.json
           else
+            echo "Gitleaks report was not generated"
             exit 1
           fi
 
@@ -121,6 +156,10 @@ jobs:
           path: gitleaks-report.json
           retention-days: 30
           if-no-files-found: error
+
+  # ==============================
+  # DAST - OWASP ZAP
+  # ==============================
 
   dast:
     name: DAST - OWASP ZAP
@@ -144,7 +183,8 @@ jobs:
       - name: Start application
         run: |
           nohup python -m flask --app app run \
-            --host 127.0.0.1 --port 5000 \
+            --host 127.0.0.1 \
+            --port 5000 \
             > application.log 2>&1 &
           echo $! > app.pid
 
@@ -157,10 +197,11 @@ jobs:
             fi
             sleep 2
           done
+
           echo "Application failed to start"
           exit 1
 
-      - name: Prepare report directory
+      - name: Prepare ZAP report directory
         run: |
           mkdir -p zap-results
           chmod 777 zap-results
@@ -183,8 +224,11 @@ jobs:
           jq '{
             site: [.site[] | {
               alerts: [.alerts[] | {
-                pluginid, alert, riskcode,
-                confidence, count
+                pluginid,
+                alert,
+                riskcode,
+                confidence,
+                count
               }]
             }]
           }' zap-results/zap-raw.json > zap-report.json
